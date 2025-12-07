@@ -1,0 +1,321 @@
+---@class MarkdownTodo
+---@field config MarkdownTodoConfig
+---@field setup fun(opts?: MarkdownTodoConfig)
+---@field toggle fun()
+---@field new_todo fun(nested?: boolean)
+---@field smart_open_below fun()
+
+local M = {}
+
+local config = require("markdown-todo.config")
+
+local TODO_PATTERN = "^(%s*)%- %[([%sx])%]"
+
+---@param line string
+---@return boolean is_todo
+---@return string|nil indent
+---@return string|nil state
+local function parse_todo(line)
+  local indent, state = line:match(TODO_PATTERN)
+  if indent then
+    return true, indent, state
+  end
+  return false, nil, nil
+end
+
+---@param indent string
+---@return number
+local function get_indent_level(indent)
+  local normalized = indent:gsub("\t", "    ")
+  return #normalized
+end
+
+---@param lnum number
+---@param new_state string
+local function set_todo_state(lnum, new_state)
+  local line = vim.api.nvim_buf_get_lines(0, lnum - 1, lnum, false)[1]
+  local is_todo, _, current_state = parse_todo(line)
+
+  if not is_todo or current_state == new_state then
+    return
+  end
+
+  local new_line = line:gsub("%- %[" .. current_state .. "%]", "- [" .. new_state .. "]", 1)
+  vim.api.nvim_buf_set_lines(0, lnum - 1, lnum, false, { new_line })
+end
+
+---@param lnum number
+---@return boolean changed
+---@return string|nil new_state
+local function toggle_todo_at_line(lnum)
+  local line = vim.api.nvim_buf_get_lines(0, lnum - 1, lnum, false)[1]
+  local is_todo, _, current_state = parse_todo(line)
+
+  if not is_todo then
+    return false, nil
+  end
+
+  local signs = config.options.signs
+  local new_state = current_state == signs.unchecked and signs.checked or signs.unchecked
+  local new_line = line:gsub("%- %[" .. current_state .. "%]", "- [" .. new_state .. "]", 1)
+  vim.api.nvim_buf_set_lines(0, lnum - 1, lnum, false, { new_line })
+
+  return true, new_state
+end
+
+---@param parent_lnum number
+---@param parent_indent_level number
+---@return table[] descendants
+local function find_all_descendants(parent_lnum, parent_indent_level)
+  local descendants = {}
+  local total_lines = vim.api.nvim_buf_line_count(0)
+
+  for lnum = parent_lnum + 1, total_lines do
+    local line = vim.api.nvim_buf_get_lines(0, lnum - 1, lnum, false)[1]
+    local is_todo, indent, state = parse_todo(line)
+
+    if is_todo then
+      local level = get_indent_level(indent)
+      if level > parent_indent_level then
+        table.insert(descendants, { lnum = lnum, state = state, indent = indent })
+      else
+        break
+      end
+    elseif line:match("^%s*$") then
+      -- continue past empty lines
+    else
+      local line_indent_level = get_indent_level(line:match("^(%s*)") or "")
+      if line_indent_level <= parent_indent_level then
+        break
+      end
+    end
+  end
+
+  return descendants
+end
+
+---@param parent_lnum number
+---@param parent_indent_level number
+---@return table[] children
+local function find_direct_children(parent_lnum, parent_indent_level)
+  local children = {}
+  local total_lines = vim.api.nvim_buf_line_count(0)
+  local first_child_indent_level = nil
+
+  for lnum = parent_lnum + 1, total_lines do
+    local line = vim.api.nvim_buf_get_lines(0, lnum - 1, lnum, false)[1]
+    local is_todo, indent, state = parse_todo(line)
+
+    if is_todo then
+      local level = get_indent_level(indent)
+      if level > parent_indent_level then
+        if first_child_indent_level == nil then
+          first_child_indent_level = level
+        end
+        if level == first_child_indent_level then
+          table.insert(children, { lnum = lnum, state = state, indent = indent })
+        end
+      else
+        break
+      end
+    elseif line:match("^%s*$") then
+      -- continue past empty lines
+    else
+      local line_indent_level = get_indent_level(line:match("^(%s*)") or "")
+      if line_indent_level <= parent_indent_level then
+        break
+      end
+    end
+  end
+
+  return children
+end
+
+---@param child_lnum number
+---@param child_indent_level number
+---@return number|nil parent_lnum
+local function find_parent_todo(child_lnum, child_indent_level)
+  for lnum = child_lnum - 1, 1, -1 do
+    local line = vim.api.nvim_buf_get_lines(0, lnum - 1, lnum, false)[1]
+    local is_todo, indent, _ = parse_todo(line)
+
+    if is_todo then
+      local level = get_indent_level(indent)
+      if level < child_indent_level then
+        return lnum
+      end
+    end
+  end
+  return nil
+end
+
+---@param parent_lnum number
+---@param new_state string
+local function cascade_state_to_children(parent_lnum, new_state)
+  if not config.options.auto_update_children then
+    return
+  end
+
+  local line = vim.api.nvim_buf_get_lines(0, parent_lnum - 1, parent_lnum, false)[1]
+  local _, indent, _ = parse_todo(line)
+  local parent_indent_level = get_indent_level(indent)
+
+  local descendants = find_all_descendants(parent_lnum, parent_indent_level)
+
+  for _, descendant in ipairs(descendants) do
+    set_todo_state(descendant.lnum, new_state)
+  end
+end
+
+---@param lnum number
+local function sync_parent_state(lnum)
+  if not config.options.auto_update_parent then
+    return
+  end
+
+  local line = vim.api.nvim_buf_get_lines(0, lnum - 1, lnum, false)[1]
+  local is_todo, indent, _ = parse_todo(line)
+
+  if not is_todo then
+    return
+  end
+
+  local current_indent_level = get_indent_level(indent)
+  local parent_lnum = find_parent_todo(lnum, current_indent_level)
+
+  if not parent_lnum then
+    return
+  end
+
+  local parent_line = vim.api.nvim_buf_get_lines(0, parent_lnum - 1, parent_lnum, false)[1]
+  local _, parent_indent_str, parent_state = parse_todo(parent_line)
+  local parent_indent_level = get_indent_level(parent_indent_str)
+
+  local siblings = find_direct_children(parent_lnum, parent_indent_level)
+
+  local signs = config.options.signs
+  local all_siblings_complete = true
+  for _, sibling in ipairs(siblings) do
+    local sibling_line = vim.api.nvim_buf_get_lines(0, sibling.lnum - 1, sibling.lnum, false)[1]
+    local _, _, sibling_state = parse_todo(sibling_line)
+    if sibling_state ~= signs.checked then
+      all_siblings_complete = false
+      break
+    end
+  end
+
+  if all_siblings_complete and parent_state == signs.unchecked then
+    local new_parent = parent_line:gsub("%- %[ %]", "- [x]", 1)
+    vim.api.nvim_buf_set_lines(0, parent_lnum - 1, parent_lnum, false, { new_parent })
+    sync_parent_state(parent_lnum)
+  elseif not all_siblings_complete and parent_state == signs.checked then
+    local new_parent = parent_line:gsub("%- %[x%]", "- [ ]", 1)
+    vim.api.nvim_buf_set_lines(0, parent_lnum - 1, parent_lnum, false, { new_parent })
+    sync_parent_state(parent_lnum)
+  end
+end
+
+function M.toggle()
+  local lnum = vim.api.nvim_win_get_cursor(0)[1]
+
+  local changed, new_state = toggle_todo_at_line(lnum)
+  if changed then
+    cascade_state_to_children(lnum, new_state)
+    sync_parent_state(lnum)
+  end
+end
+
+---@param nested? boolean
+function M.new_todo(nested)
+  local lnum = vim.api.nvim_win_get_cursor(0)[1]
+  local line = vim.api.nvim_buf_get_lines(0, lnum - 1, lnum, false)[1]
+  local is_todo, indent, _ = parse_todo(line)
+
+  local new_indent = ""
+  if is_todo then
+    new_indent = indent
+    if nested then
+      local use_tabs = not vim.bo.expandtab
+      if use_tabs then
+        new_indent = new_indent .. "\t"
+      else
+        local shiftwidth = vim.bo.shiftwidth
+        if shiftwidth == 0 then
+          shiftwidth = vim.bo.tabstop
+        end
+        new_indent = new_indent .. string.rep(" ", shiftwidth)
+      end
+    end
+  else
+    new_indent = line:match("^(%s*)") or ""
+  end
+
+  local signs = config.options.signs
+  local new_line = new_indent .. "- [" .. signs.unchecked .. "] "
+  vim.api.nvim_buf_set_lines(0, lnum, lnum, false, { new_line })
+  vim.api.nvim_win_set_cursor(0, { lnum + 1, #new_line })
+  vim.cmd("startinsert!")
+end
+
+function M.smart_open_below()
+  local lnum = vim.api.nvim_win_get_cursor(0)[1]
+  local line = vim.api.nvim_buf_get_lines(0, lnum - 1, lnum, false)[1]
+  local is_todo, _, _ = parse_todo(line)
+
+  if is_todo then
+    local todo_text = line:match("%- %[.%]%s*(.*)")
+    if todo_text == "" then
+      vim.api.nvim_buf_set_lines(0, lnum - 1, lnum, false, { "" })
+      vim.cmd("normal! o")
+    else
+      M.new_todo(false)
+    end
+  else
+    vim.cmd("normal! o")
+  end
+end
+
+local function setup_buffer_keymaps()
+  local keymaps = config.options.keymaps
+
+  if keymaps.toggle then
+    vim.keymap.set("n", keymaps.toggle, M.toggle, { buffer = true, desc = "Toggle markdown todo" })
+  end
+
+  if keymaps.toggle_alt then
+    vim.keymap.set("n", keymaps.toggle_alt, M.toggle, { buffer = true, desc = "[T]oggle [T]odo" })
+  end
+
+  if keymaps.new_todo then
+    vim.keymap.set("n", keymaps.new_todo, function()
+      M.new_todo(false)
+    end, { buffer = true, desc = "[T]odo [N]ew" })
+  end
+
+  if keymaps.new_nested then
+    vim.keymap.set("n", keymaps.new_nested, function()
+      M.new_todo(true)
+    end, { buffer = true, desc = "[T]odo [N]ested" })
+  end
+
+  if keymaps.smart_open then
+    vim.keymap.set("n", keymaps.smart_open, M.smart_open_below, { buffer = true, desc = "Smart open below" })
+  end
+end
+
+---@param opts? MarkdownTodoConfig
+function M.setup(opts)
+  config.setup(opts)
+
+  vim.api.nvim_create_autocmd("FileType", {
+    group = vim.api.nvim_create_augroup("MarkdownTodo", { clear = true }),
+    pattern = "markdown",
+    callback = setup_buffer_keymaps,
+  })
+
+  if vim.bo.filetype == "markdown" then
+    setup_buffer_keymaps()
+  end
+end
+
+return M
