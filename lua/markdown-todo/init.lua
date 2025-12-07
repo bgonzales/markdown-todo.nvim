@@ -267,11 +267,13 @@ function M.smart_open_below()
     if todo_text == "" then
       vim.api.nvim_buf_set_lines(0, lnum - 1, lnum, false, { "" })
       vim.cmd("normal! o")
+      vim.cmd("startinsert")
     else
       M.new_todo(false)
     end
   else
     vim.cmd("normal! o")
+    vim.cmd("startinsert")
   end
 end
 
