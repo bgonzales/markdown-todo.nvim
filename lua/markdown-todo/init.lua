@@ -9,14 +9,51 @@ local M = {}
 
 local config = require("markdown-todo.config")
 
-local TODO_PATTERN = "^(%s*)%- %[([%sx])%]"
+-- Cached pattern to avoid rebuilding on every parse
+local cached_pattern = nil
+local cached_signs = nil
+
+--- Escape special Lua pattern characters
+---@param str string
+---@return string
+local function escape_pattern(str)
+  return str:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
+end
+
+--- Escape special characters for use inside a Lua character class [...]
+--- In character classes: ^ at start, - in middle, ] anywhere, and % need escaping
+---@param str string
+---@return string
+local function escape_char_class(str)
+  -- Escape %, ], ^, and -
+  return str:gsub("([%%%]%^%-])", "%%%1")
+end
+
+--- Build the todo pattern dynamically based on configured signs (with caching)
+---@return string
+local function get_todo_pattern()
+  local signs = config.options.signs
+  -- Rebuild pattern only if signs changed
+  if cached_pattern and cached_signs and
+     cached_signs.unchecked == signs.unchecked and
+     cached_signs.checked == signs.checked then
+    return cached_pattern
+  end
+
+  local unchecked = escape_char_class(signs.unchecked)
+  local checked = escape_char_class(signs.checked)
+  cached_pattern = "^(%s*)%- %[([" .. unchecked .. checked .. "])%]"
+  cached_signs = { unchecked = signs.unchecked, checked = signs.checked }
+  return cached_pattern
+end
 
 ---@param line string
 ---@return boolean is_todo
 ---@return string|nil indent
 ---@return string|nil state
 local function parse_todo(line)
-  local indent, state = line:match(TODO_PATTERN)
+  local pattern = get_todo_pattern()
+  local indent, state = line:match(pattern)
   if indent then
     return true, indent, state
   end
@@ -40,7 +77,8 @@ local function set_todo_state(lnum, new_state)
     return
   end
 
-  local new_line = line:gsub("%- %[" .. current_state .. "%]", "- [" .. new_state .. "]", 1)
+  local old_pattern = "%- %[" .. escape_pattern(current_state) .. "%]"
+  local new_line = line:gsub(old_pattern, "- [" .. new_state .. "]", 1)
   vim.api.nvim_buf_set_lines(0, lnum - 1, lnum, false, { new_line })
 end
 
@@ -57,11 +95,15 @@ local function toggle_todo_at_line(lnum)
 
   local signs = config.options.signs
   local new_state = current_state == signs.unchecked and signs.checked or signs.unchecked
-  local new_line = line:gsub("%- %[" .. current_state .. "%]", "- [" .. new_state .. "]", 1)
+  local old_pattern = "%- %[" .. escape_pattern(current_state) .. "%]"
+  local new_line = line:gsub(old_pattern, "- [" .. new_state .. "]", 1)
   vim.api.nvim_buf_set_lines(0, lnum - 1, lnum, false, { new_line })
 
   return true, new_state
 end
+
+-- Batch size for reading lines (balance between IPC calls and memory)
+local BATCH_SIZE = 100
 
 ---@param parent_lnum number
 ---@param parent_indent_level number
@@ -69,26 +111,34 @@ end
 local function find_all_descendants(parent_lnum, parent_indent_level)
   local descendants = {}
   local total_lines = vim.api.nvim_buf_line_count(0)
+  local start_lnum = parent_lnum + 1
 
-  for lnum = parent_lnum + 1, total_lines do
-    local line = vim.api.nvim_buf_get_lines(0, lnum - 1, lnum, false)[1]
-    local is_todo, indent, state = parse_todo(line)
+  while start_lnum <= total_lines do
+    local end_lnum = math.min(start_lnum + BATCH_SIZE - 1, total_lines)
+    local lines = vim.api.nvim_buf_get_lines(0, start_lnum - 1, end_lnum, false)
 
-    if is_todo then
-      local level = get_indent_level(indent)
-      if level > parent_indent_level then
-        table.insert(descendants, { lnum = lnum, state = state, indent = indent })
+    for i, line in ipairs(lines) do
+      local lnum = start_lnum + i - 1
+      local is_todo, indent, state = parse_todo(line)
+
+      if is_todo then
+        local level = get_indent_level(indent)
+        if level > parent_indent_level then
+          table.insert(descendants, { lnum = lnum, state = state, indent = indent })
+        else
+          return descendants
+        end
+      elseif line:match("^%s*$") then
+        -- continue past empty lines
       else
-        break
-      end
-    elseif line:match("^%s*$") then
-      -- continue past empty lines
-    else
-      local line_indent_level = get_indent_level(line:match("^(%s*)") or "")
-      if line_indent_level <= parent_indent_level then
-        break
+        local line_indent_level = get_indent_level(line:match("^(%s*)") or "")
+        if line_indent_level <= parent_indent_level then
+          return descendants
+        end
       end
     end
+
+    start_lnum = end_lnum + 1
   end
 
   return descendants
@@ -101,31 +151,39 @@ local function find_direct_children(parent_lnum, parent_indent_level)
   local children = {}
   local total_lines = vim.api.nvim_buf_line_count(0)
   local first_child_indent_level = nil
+  local start_lnum = parent_lnum + 1
 
-  for lnum = parent_lnum + 1, total_lines do
-    local line = vim.api.nvim_buf_get_lines(0, lnum - 1, lnum, false)[1]
-    local is_todo, indent, state = parse_todo(line)
+  while start_lnum <= total_lines do
+    local end_lnum = math.min(start_lnum + BATCH_SIZE - 1, total_lines)
+    local lines = vim.api.nvim_buf_get_lines(0, start_lnum - 1, end_lnum, false)
 
-    if is_todo then
-      local level = get_indent_level(indent)
-      if level > parent_indent_level then
-        if first_child_indent_level == nil then
-          first_child_indent_level = level
+    for i, line in ipairs(lines) do
+      local lnum = start_lnum + i - 1
+      local is_todo, indent, state = parse_todo(line)
+
+      if is_todo then
+        local level = get_indent_level(indent)
+        if level > parent_indent_level then
+          if first_child_indent_level == nil then
+            first_child_indent_level = level
+          end
+          if level == first_child_indent_level then
+            table.insert(children, { lnum = lnum, state = state, indent = indent })
+          end
+        else
+          return children
         end
-        if level == first_child_indent_level then
-          table.insert(children, { lnum = lnum, state = state, indent = indent })
-        end
+      elseif line:match("^%s*$") then
+        -- continue past empty lines
       else
-        break
-      end
-    elseif line:match("^%s*$") then
-      -- continue past empty lines
-    else
-      local line_indent_level = get_indent_level(line:match("^(%s*)") or "")
-      if line_indent_level <= parent_indent_level then
-        break
+        local line_indent_level = get_indent_level(line:match("^(%s*)") or "")
+        if line_indent_level <= parent_indent_level then
+          return children
+        end
       end
     end
+
+    start_lnum = end_lnum + 1
   end
 
   return children
@@ -135,17 +193,29 @@ end
 ---@param child_indent_level number
 ---@return number|nil parent_lnum
 local function find_parent_todo(child_lnum, child_indent_level)
-  for lnum = child_lnum - 1, 1, -1 do
-    local line = vim.api.nvim_buf_get_lines(0, lnum - 1, lnum, false)[1]
-    local is_todo, indent, _ = parse_todo(line)
+  local end_lnum = child_lnum - 1
 
-    if is_todo then
-      local level = get_indent_level(indent)
-      if level < child_indent_level then
-        return lnum
+  while end_lnum >= 1 do
+    local start_lnum = math.max(end_lnum - BATCH_SIZE + 1, 1)
+    local lines = vim.api.nvim_buf_get_lines(0, start_lnum - 1, end_lnum, false)
+
+    -- Process lines in reverse order (from end_lnum down to start_lnum)
+    for i = #lines, 1, -1 do
+      local lnum = start_lnum + i - 1
+      local line = lines[i]
+      local is_todo, indent, _ = parse_todo(line)
+
+      if is_todo then
+        local level = get_indent_level(indent)
+        if level < child_indent_level then
+          return lnum
+        end
       end
     end
+
+    end_lnum = start_lnum - 1
   end
+
   return nil
 end
 
@@ -195,21 +265,22 @@ local function sync_parent_state(lnum)
 
   local signs = config.options.signs
   local all_siblings_complete = true
+  -- Use the state already captured by find_direct_children (no extra reads needed)
   for _, sibling in ipairs(siblings) do
-    local sibling_line = vim.api.nvim_buf_get_lines(0, sibling.lnum - 1, sibling.lnum, false)[1]
-    local _, _, sibling_state = parse_todo(sibling_line)
-    if sibling_state ~= signs.checked then
+    if sibling.state ~= signs.checked then
       all_siblings_complete = false
       break
     end
   end
 
   if all_siblings_complete and parent_state == signs.unchecked then
-    local new_parent = parent_line:gsub("%- %[ %]", "- [x]", 1)
+    local old_pattern = "%- %[" .. escape_pattern(signs.unchecked) .. "%]"
+    local new_parent = parent_line:gsub(old_pattern, "- [" .. signs.checked .. "]", 1)
     vim.api.nvim_buf_set_lines(0, parent_lnum - 1, parent_lnum, false, { new_parent })
     sync_parent_state(parent_lnum)
   elseif not all_siblings_complete and parent_state == signs.checked then
-    local new_parent = parent_line:gsub("%- %[x%]", "- [ ]", 1)
+    local old_pattern = "%- %[" .. escape_pattern(signs.checked) .. "%]"
+    local new_parent = parent_line:gsub(old_pattern, "- [" .. signs.unchecked .. "]", 1)
     vim.api.nvim_buf_set_lines(0, parent_lnum - 1, parent_lnum, false, { new_parent })
     sync_parent_state(parent_lnum)
   end
@@ -253,7 +324,12 @@ function M.new_todo(nested)
   local signs = config.options.signs
   local new_line = new_indent .. "- [" .. signs.unchecked .. "] "
   vim.api.nvim_buf_set_lines(0, lnum, lnum, false, { new_line })
-  vim.api.nvim_win_set_cursor(0, { lnum + 1, #new_line })
+
+  -- Sync parent state since we added a new unchecked child
+  local new_lnum = lnum + 1
+  sync_parent_state(new_lnum)
+
+  vim.api.nvim_win_set_cursor(0, { new_lnum, #new_line })
   vim.cmd("startinsert!")
 end
 
