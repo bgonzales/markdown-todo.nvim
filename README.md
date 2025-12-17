@@ -99,6 +99,8 @@ require("markdown-todo").setup({
 When you check all items under "Design phase", it automatically gets checked.
 When you uncheck "Project tasks", all nested items get unchecked.
 
+https://github.com/user-attachments/assets/3622eb86-e5f4-440a-8a66-c90991290882
+
 ## License
 
 MIT
